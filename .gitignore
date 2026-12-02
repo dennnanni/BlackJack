@@ -3,3 +3,6 @@
 outbox.db
 report
 diagrams
+
+latex/*
+!latex/slides.tex

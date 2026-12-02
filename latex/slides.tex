@@ -1,0 +1,259 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+
+\usetheme[numbering=fraction,sectionpage=none,progressbar=frametitle]{metropolis}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,calc,fit,backgrounds}
+
+\setbeamertemplate{itemize items}{\textbullet}
+\setlength{\leftmargini}{1.2em}
+
+\definecolor{central}{HTML}{1F6F8B}
+\definecolor{game}{HTML}{D98324}
+
+\setbeamercolor{itemize item}{fg=central}
+
+\tikzset{
+  every node/.style={font=\footnotesize},
+  box/.style={draw=black!70, fill=white, rounded corners=1pt, align=center,
+              minimum height=7mm, minimum width=20mm, inner sep=3pt},
+  db/.style={cylinder, shape border rotate=90, aspect=0.2, draw=black!70,
+             fill=white, align=center, minimum height=8mm, minimum width=16mm},
+  arr/.style={-{Stealth[length=1.8mm]}, black!80},
+  group/.style={fill=black!5, rounded corners=2pt, inner sep=5pt},
+  lbl/.style={fill=white, inner sep=1pt},
+  cbox/.style={box, draw=central, thick, fill=central!8},
+  gbox/.style={box, draw=game, thick, fill=game!10},
+  cdb/.style={db, draw=central, thick, fill=central!8},
+  gdb/.style={db, draw=game, thick, fill=game!10},
+  cgroup/.style={group, fill=central!12},
+  ggroup/.style={group, fill=game!15},
+}
+
+\title{BlackJack}
+\author{Juri Guglielmi, Denise Nanni}
+\institute{Distributed Systems, A.Y. 2024/2025}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Problem statement}
+  \begin{itemize}
+    \item Players in different places sit at shared tables and play in real time
+    \item Each table runs timed rounds, and many tables play at the same time
+    \item Players bet money: no balance may be lost or counted twice
+    \item The number of players varies, and table capacity must follow it
+    \item Servers crash and networks split: a fault should reach as few players as possible
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{What the problem requires}
+  \begin{itemize}
+    \item Keep the money in one consistent place, and run the games elsewhere
+    \item During a partition, prefer consistency: a table can pause, a balance cannot be wrong
+    \item Replicate the money service, but keep a single copy of its data
+    \item Detect failed or unreachable nodes with heartbeats and timeouts
+    \item Bound how long a node that lost contact may keep acting alone
+    \item Deliver each result at least once, and apply it at most once
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Architecture}
+  \centering
+  \begin{tikzpicture}
+    \node[box] (b) at (0,0) {Browsers};
+    \node[box] (lb) at (3.2,1.3) {nginx};
+    \node[cbox] (c1) at (6.4,1.9) {Central 1};
+    \node[cbox] (c2) at (6.4,0.7) {Central 2};
+    \node[cdb] (pg) at (9.6,1.3) {PostgreSQL};
+    \node[gbox] (g1) at (4.6,-1.4) {Game server 1};
+    \node[gbox] (g2) at (8.2,-1.4) {Game server \(n\)};
+    \node at ($(g1)!0.5!(g2)$) {\dots};
+
+    \begin{scope}[on background layer]
+      \node[cgroup, fit=(c1)(c2)(pg)] {};
+      \node[ggroup, fit=(g1)(g2)] {};
+    \end{scope}
+
+    \draw[arr] (b) -- node[lbl, above left] {HTTP} (lb);
+    \draw[arr] (lb) -- (c1);
+    \draw[arr] (lb) -- (c2);
+    \draw[arr] (c1) -- (pg);
+    \draw[arr] (c2) -- (pg);
+    \draw[arr, game, thick] (b) |- node[lbl, pos=0.75, below] {WebSocket} (g1);
+    \draw[arr, dashed] (g1) -- node[lbl] {HTTP} (c2);
+    \draw[arr, dashed] (g2) -- (c2);
+  \end{tikzpicture}
+
+  \vspace{4mm}
+  \raggedright
+  \begin{itemize}
+    \item Central server: accounts and balances, two stateless replicas on one database
+    \item Game servers: tables and rounds, registered at runtime, report results to central
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Joining a table}
+  \centering
+  \begin{tikzpicture}[x=1cm, y=0.55cm]
+    \foreach \x/\n/\s in {0/Browser/box, 3.6/Central/cbox, 7.2/PostgreSQL/cbox, 10.8/Game server/gbox} {
+      \node[\s] at (\x,0) {\n};
+      \draw[black!30] (\x,-0.7) -- (\x,-6.6);
+    }
+    \draw[arr] (0,-1.8) -- node[above] {play, with buy-in} (3.6,-1.8);
+    \draw[arr] (3.6,-2.9) -- node[above] {reserve buy-in, take seat} (7.2,-2.9);
+    \draw[arr] (3.6,-4.0) -- node[above] {signed join token} (0,-4.0);
+    \draw[arr, game, thick] (0,-5.1) -- node[above, pos=0.3] {join, with token} (10.8,-5.1);
+    \draw[arr, game, thick] (0,-6.2) -- node[above, pos=0.3] {WebSocket: sit at a table} (10.8,-6.2);
+  \end{tikzpicture}
+
+  \vspace{4mm}
+  \raggedright
+  \begin{itemize}
+    \item The buy-in is the part of the balance a game server is allowed to play
+    \item The signed token carries user, buy-in and server: no server-to-server call
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Delivering round results}
+  \centering
+  \begin{tikzpicture}[node distance=10mm]
+    \node[gbox] (loop) {Game loop};
+    \node[gdb, right=of loop] (ob) {Outbox};
+    \node[gbox, right=of ob] (snd) {Sender};
+    \node[cbox, right=of snd] (c) {Central};
+    \node[cdb, right=of c] (pg) {PostgreSQL};
+    \draw[arr] (loop) -- node[above] {write} (ob);
+    \draw[arr] (ob) -- (snd);
+    \draw[arr] (snd) -- node[above] {send} (c);
+    \draw[arr] (c) -- (pg);
+    \draw[arr, dashed] (c.south) to[bend left=20] node[lbl, below] {acknowledgement, entry removed} (ob.south);
+  \end{tikzpicture}
+
+  \vspace{6mm}
+  \raggedright
+  \begin{itemize}
+    \item Written to the outbox before the table shows it, resent until acknowledged
+    \item Round id saved in the same transaction as the balance change: duplicates rejected
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Failures and partitions}
+  \centering
+  \begin{tikzpicture}[x=0.3cm]
+    \draw[arr] (0,0) -- (39,0);
+    \node at (19.5,-0.8) {seconds since the last heartbeat};
+    \foreach \t in {0, 15, 30}
+      \draw (\t,0.1) -- (\t,-0.1) node[below] {\t};
+    \draw (33,0.15) -- (33.6,-0.15);
+    \draw (37,0.1) -- (37,-0.1) node[below] {240};
+
+    \node[anchor=east] at (-0.3,1.0) {Game server};
+    \node[anchor=east] at (-0.3,2.0) {Central};
+
+    \fill[game!35] (0,0.75) rectangle (15,1.25);
+    \node at (7.5,1.0) {plays new rounds};
+    \fill[game!10] (15,0.75) rectangle (30,1.25);
+    \node at (22.5,1.0) {no new rounds};
+
+    \fill[central!25] (0,1.75) rectangle (30,2.25);
+    \node at (15,2.0) {keeps the players' seats on this server};
+    \draw[central, thick] (30,0.3) -- (30,2.6) node[above, align=center] {seats\\released};
+    \draw[central, thick] (37,0.3) -- (37,2.6) node[above, align=center] {buy-ins\\returned};
+  \end{tikzpicture}
+
+  \vspace{4mm}
+  \raggedright
+  \begin{itemize}
+    \item The game server stops starting rounds before central can move its players
+    \item After a crash the round is lost, but its stake is still in the buy-in
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Coordination between central replicas}
+  \begin{itemize}
+    \item The replicas never talk to each other, only through the database
+    \item Row locks: no balance spent twice, no table over capacity
+    \item Unique constraints: one seat per player, one open buy-in per server
+    \item Advisory lock: one replica at a time runs the periodic cleanup
+    \item Database clock: all replicas agree on timeouts
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Maintenance}
+  \centering
+  \begin{tikzpicture}[node distance=24mm]
+    \node[cbox] (act) {Active};
+    \node[gbox, right=of act] (cls) {Closing};
+    \node[box, fill=black!8, right=of cls] (mnt) {Maintenance};
+    \draw[arr] (act) -- node[above] {admin request} (cls);
+    \draw[arr] (cls) -- node[above] {server empty} (mnt);
+    \draw[arr] (mnt.south) to[bend left=25] node[lbl, below] {restart and register} (act.south);
+  \end{tikzpicture}
+
+  \vspace{6mm}
+  \raggedright
+  \begin{itemize}
+    \item No new players; rounds end and players go back to central
+    \item Once its results are delivered, the server can be stopped or updated
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Implementation}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    Part & Technology \\
+    \midrule
+    Central server, game servers & Python, Flask, Flask-SocketIO \\
+    Browser to game server & WebSocket (Socket.IO) \\
+    Server to server & HTTP with JSON, JWT signed with a shared secret \\
+    Central database & PostgreSQL \\
+    Game server outbox & SQLite file on a Docker volume \\
+    Load balancer & nginx \\
+    Deployment & Docker Compose, containers restarted on failure \\
+    \bottomrule
+  \end{tabular}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Validation}
+  \begin{itemize}
+    \item pytest: game rules, tokens, outbox, buy-ins, results
+    \item Crashes simulated by reopening the outbox
+    \item Duplicated results applied only once
+    \item Manual tests on the full deployment, stopping containers to inject faults
+    \item Database locks and background threads: manual tests only
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{Conclusions and future work}
+  \begin{itemize}
+    \item Balances stay correct across crashes, retries and partitions
+    \item Game servers join at runtime and fail independently
+    \item A partitioned table pauses; a crash voids the current round
+  \end{itemize}
+  \vspace{3mm}
+  Future work
+  \begin{itemize}
+    \item Replicate the database and the load balancer
+    \item Asymmetric keys for tokens, and TLS
+    \item Service discovery for the central replicas
+    \item An audit log of every money movement
+  \end{itemize}
+\end{frame}
+
+\end{document}
