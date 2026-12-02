@@ -1,4 +1,4 @@
-\documentclass[aspectratio=169,11pt]{beamer}
+\documentclass[aspectratio=169,10pt]{beamer}
 
 \usetheme[numbering=fraction,sectionpage=none,progressbar=frametitle]{metropolis}
 \usepackage[utf8]{inputenc}
@@ -44,23 +44,24 @@
 % ---------------------------------------------------------------------------
 \begin{frame}{Problem statement}
   \begin{itemize}
-    \item Players in different places sit at shared tables and play in real time
-    \item Each table runs timed rounds, and many tables play at the same time
-    \item Players bet money: no balance may be lost or counted twice
-    \item The number of players varies, and table capacity must follow it
-    \item Servers crash and networks split: a fault should reach as few players as possible
+    \item Players in different places sit at shared tables and play in real time.
+    \item Many tables run concurrently, each with timed rounds and turns.
+    \item Balances are a shared resource, and no money may be lost or counted twice.
+    \item The number of players varies, so the system has to scale with the load.
+    \item Servers can crash and the network can partition, and neither may corrupt a balance.
   \end{itemize}
 \end{frame}
 
 % ---------------------------------------------------------------------------
 \begin{frame}{What the problem requires}
   \begin{itemize}
-    \item Keep the money in one consistent place, and run the games elsewhere
-    \item During a partition, prefer consistency: a table can pause, a balance cannot be wrong
-    \item Replicate the money service, but keep a single copy of its data
-    \item Detect failed or unreachable nodes with heartbeats and timeouts
-    \item Bound how long a node that lost contact may keep acting alone
-    \item Deliver each result at least once, and apply it at most once
+    \item Money needs strong consistency, while the games need to scale horizontally.
+    \item During a network partition, the system must prefer consistency to availability.
+    \item Every money transfer must be an ACID transaction on a single source of truth.
+    \item The service that handles money can be replicated if its replicas are stateless.
+    \item Failed or unreachable nodes are detected with heartbeats and timeouts.
+    \item A lease bounds how long a node that lost contact may keep acting on its own.
+    \item Results delivered at least once and applied at most once are applied exactly once.
   \end{itemize}
 \end{frame}
 
@@ -69,7 +70,7 @@
   \centering
   \begin{tikzpicture}
     \node[box] (b) at (0,0) {Browsers};
-    \node[box] (lb) at (3.2,1.3) {nginx};
+    \node[box] (lb) at (3.2,1.3) {nginx\\[-1pt]load balancer};
     \node[cbox] (c1) at (6.4,1.9) {Central 1};
     \node[cbox] (c2) at (6.4,0.7) {Central 2};
     \node[cdb] (pg) at (9.6,1.3) {PostgreSQL};
@@ -95,8 +96,9 @@
   \vspace{4mm}
   \raggedright
   \begin{itemize}
-    \item Central server: accounts and balances, two stateless replicas on one database
-    \item Game servers: tables and rounds, registered at runtime, report results to central
+    \item The central replicas are stateless and share one database, so either can serve any request.
+    \item Game servers keep the tables in memory and push each table's events to its players.
+    \item New game servers can register at runtime, so the system scales out.
   \end{itemize}
 \end{frame}
 
@@ -118,8 +120,8 @@
   \vspace{4mm}
   \raggedright
   \begin{itemize}
-    \item The buy-in is the part of the balance a game server is allowed to play
-    \item The signed token carries user, buy-in and server: no server-to-server call
+    \item The buy-in reserves part of the balance for one game server, so the money that server sees can diverge from central only by that amount.
+    \item The join token is a signed, single-use JWT, so the servers do not talk during dispatch.
   \end{itemize}
 \end{frame}
 
@@ -136,14 +138,15 @@
     \draw[arr] (ob) -- (snd);
     \draw[arr] (snd) -- node[above] {send} (c);
     \draw[arr] (c) -- (pg);
-    \draw[arr, dashed] (c.south) to[bend left=20] node[lbl, below] {acknowledgement, entry removed} (ob.south);
+    \draw[arr, dashed] (c.south) to[bend left=20] node[lbl, below] {ack, entry removed} (ob.south);
   \end{tikzpicture}
 
   \vspace{6mm}
   \raggedright
   \begin{itemize}
-    \item Written to the outbox before the table shows it, resent until acknowledged
-    \item Round id saved in the same transaction as the balance change: duplicates rejected
+    \item A result is stored in a local outbox before the table shows it, so it survives a crash, and it is resent until central acknowledges it.
+    \item Central saves the round id in the same transaction as the balance, so duplicates are rejected.
+    \item Results are sent before leaves, so a stake is charged before its buy-in is closed.
   \end{itemize}
 \end{frame}
 
@@ -162,32 +165,32 @@
     \node[anchor=east] at (-0.3,2.0) {Central};
 
     \fill[game!35] (0,0.75) rectangle (15,1.25);
-    \node at (7.5,1.0) {plays new rounds};
+    \node at (7.5,1.0) {lease valid};
     \fill[game!10] (15,0.75) rectangle (30,1.25);
-    \node at (22.5,1.0) {no new rounds};
+    \node at (22.5,1.0) {lease expired: no new rounds};
 
     \fill[central!25] (0,1.75) rectangle (30,2.25);
-    \node at (15,2.0) {keeps the players' seats on this server};
-    \draw[central, thick] (30,0.3) -- (30,2.6) node[above, align=center] {seats\\released};
-    \draw[central, thick] (37,0.3) -- (37,2.6) node[above, align=center] {buy-ins\\returned};
+    \node at (15,2.0) {seats kept as soft state};
+    \draw[central, thick] (30,0.3) -- (30,2.6) node[above, align=center] {seat\\takeover};
+    \draw[central, thick] (37,0.3) -- (37,2.6) node[above, align=center] {buy-ins\\settled};
   \end{tikzpicture}
 
-  \vspace{4mm}
+  \vspace{1mm}
   \raggedright
   \begin{itemize}
-    \item The game server stops starting rounds before central can move its players
-    \item After a crash the round is lost, but its stake is still in the buy-in
+    \item The lease expires before the seat takeover, so a game server stops starting rounds before central can move its players elsewhere.
+    \item After a crash the round is voided, but its stake is still in the buy-in, and on restart the server replays its outbox.
   \end{itemize}
 \end{frame}
 
 % ---------------------------------------------------------------------------
 \begin{frame}{Coordination between central replicas}
   \begin{itemize}
-    \item The replicas never talk to each other, only through the database
-    \item Row locks: no balance spent twice, no table over capacity
-    \item Unique constraints: one seat per player, one open buy-in per server
-    \item Advisory lock: one replica at a time runs the periodic cleanup
-    \item Database clock: all replicas agree on timeouts
+    \item The replicas never talk to each other and coordinate only through the database.
+    \item Row locks, always taken in the same order, prevent double spending and deadlocks.
+    \item Unique constraints allow one seat per player and one open buy-in per server.
+    \item An advisory lock ensures that only one replica at a time runs the cleanup.
+    \item All timestamps come from the database clock, so replicas agree on every timeout.
   \end{itemize}
 \end{frame}
 
@@ -199,15 +202,15 @@
     \node[gbox, right=of act] (cls) {Closing};
     \node[box, fill=black!8, right=of cls] (mnt) {Maintenance};
     \draw[arr] (act) -- node[above] {admin request} (cls);
-    \draw[arr] (cls) -- node[above] {server empty} (mnt);
+    \draw[arr] (cls) -- node[above] {drained} (mnt);
     \draw[arr] (mnt.south) to[bend left=25] node[lbl, below] {restart and register} (act.south);
   \end{tikzpicture}
 
   \vspace{6mm}
   \raggedright
   \begin{itemize}
-    \item No new players; rounds end and players go back to central
-    \item Once its results are delivered, the server can be stopped or updated
+    \item Dispatch stops first, and central retries the shutdown until the server accepts it.
+    \item Draining one server at a time allows rolling updates without losing money.
   \end{itemize}
 \end{frame}
 
@@ -218,11 +221,12 @@
     Part & Technology \\
     \midrule
     Central server, game servers & Python, Flask, Flask-SocketIO \\
-    Browser to game server & WebSocket (Socket.IO) \\
-    Server to server & HTTP with JSON, JWT signed with a shared secret \\
-    Central database & PostgreSQL \\
+    Browser to central & HTTP request--response, signed session cookie \\
+    Browser to game server & WebSocket, Socket.IO rooms (publish--subscribe) \\
+    Server to server & HTTP API with JSON, JWT signed with a shared secret \\
+    Central database & PostgreSQL: ACID transactions, row and advisory locks \\
     Game server outbox & SQLite file on a Docker volume \\
-    Load balancer & nginx \\
+    Load balancer & nginx: round-robin, passive health checks \\
     Deployment & Docker Compose, containers restarted on failure \\
     \bottomrule
   \end{tabular}
@@ -231,28 +235,28 @@
 % ---------------------------------------------------------------------------
 \begin{frame}{Validation}
   \begin{itemize}
-    \item pytest: game rules, tokens, outbox, buy-ins, results
-    \item Crashes simulated by reopening the outbox
-    \item Duplicated results applied only once
-    \item Manual tests on the full deployment, stopping containers to inject faults
-    \item Database locks and background threads: manual tests only
+    \item Unit and component tests cover the game logic, the tokens, the outbox and the buy-ins.
+    \item A crash is simulated by reopening the outbox, and duplicate results are applied once.
+    \item Some tests reproduce race conditions between replicas during dispatch.
+    \item End-to-end tests run on Docker Compose, with faults injected by stopping containers.
+    \item Database locks, the database clock and background threads are tested only manually.
   \end{itemize}
 \end{frame}
 
 % ---------------------------------------------------------------------------
 \begin{frame}{Conclusions and future work}
   \begin{itemize}
-    \item Balances stay correct across crashes, retries and partitions
-    \item Game servers join at runtime and fail independently
-    \item A partitioned table pauses; a crash voids the current round
+    \item Balances stay consistent across crashes, retries and network partitions.
+    \item Game servers scale horizontally, and a failure stays within one server.
+    \item The cost is availability: a partitioned table pauses and a crashed round is voided.
   \end{itemize}
   \vspace{3mm}
   Future work
   \begin{itemize}
-    \item Replicate the database and the load balancer
-    \item Asymmetric keys for tokens, and TLS
-    \item Service discovery for the central replicas
-    \item An audit log of every money movement
+    \item Replicating the database with consensus-based failover would remove the main single point of failure.
+    \item Asymmetric token signing and TLS would replace the shared secret and plain HTTP.
+    \item Service discovery would let central replicas be added at runtime.
+    \item An append-only audit log would record every money movement.
   \end{itemize}
 \end{frame}
 
